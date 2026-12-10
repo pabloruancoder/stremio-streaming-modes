@@ -43,6 +43,12 @@ jobs:
           # Onde está a cópia publicada (lê dela o histórico de "adicionados recentemente").
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: node scripts/build-static.mjs ../dist
+      # Canais de TV ao vivo (aba "TV" do app da Fire TV): Free-TV + iptvcat Brasil (só no ar) -> /canais/brasil.json.
+      # Não derruba a publicação se as fontes falharem.
+      - name: Gerar canais de TV
+        working-directory: addon
+        continue-on-error: true
+        run: node scripts/build-canais.mjs ../dist
       # Intros próprias (addon/intro-publica/<modo>.mp4) ficam em /intro/<modo>.mp4 no Pages.
       - name: Copiar intros públicas
         run: |

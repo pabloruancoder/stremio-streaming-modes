@@ -1,0 +1,237 @@
+// Canais de TV ao vivo do Brasil para a aba "TV" do app da Fire TV (Streaming Modes TV).
+// Fontes: Free-TV (github.com/Free-TV/IPTV, só canais abertos) + iptvcat.net/brazil (só os que estão no ar).
+// Junta o mesmo canal de regiões diferentes (ex.: RecordTV + RecordTV Interior SP) em um item com várias regiões.
+// Saída: <dist>/canais/brasil.json
+//
+// Canais pagos (Telecine, ESPN, HBO...) ficam de fora: nas listas públicas eles são retransmissões sem licença.
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+const OUT = process.argv[2] || '../dist';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36';
+const FREE_TV = 'https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_brazil.m3u8';
+const IPTVCAT = process.env.IPTVCAT_URL || 'https://iptvcat.net/brazil__1'; // IPTVCAT_URL: só para testar com páginas salvas
+
+// Marcas de TV paga: ficam de fora.
+const PAGOS = [
+  'telecine', 'espn', 'hbo', 'globonews', 'globoplay', 'sportv', 'premiere', 'combate', 'a&e', 'a e latin', 'cartoon',
+  'discovery', 'tlc', 'studio universal', 'universal tv', 'tooncast', 'warner', 'tnt', 'space', 'fox', 'disney',
+  'nickelodeon', 'nick jr', 'paramount', 'megapix', 'axn', 'sony', 'history', 'lifetime', 'multishow', 'gnt',
+  'viva', 'canal brasil', 'gloob', 'off', 'bis', 'national geographic', 'nat geo', 'amc', 'film&arts', 'film arts',
+  'cinemax', 'star channel', 'star+', 'tcm', 'syfy', 'e! ', 'comedy central', 'mtv', 'vh1', 'discovery kids',
+  'animal planet', 'arte 1', 'ra tim bum', 'tv series', 'curta', 'woohoo', 'bandsports', 'band sports', 'sbt kids',
+];
+
+// Emissoras com várias regiões: o nome do grupo e como o nome pode começar.
+const REDES = [
+  ['Record News', ['record news']],
+  ['Record TV', ['recordtv', 'record tv', 'rede record', 'record']],
+  ['SBT', ['sbt']],
+  ['TV Globo', ['tv globo', 'rede globo', 'globo']],
+  ['Band', ['tv bandeirantes', 'rede bandeirantes', 'bandeirantes', 'band']],
+  ['RedeTV!', ['redetv!', 'redetv', 'rede tv!', 'rede tv']],
+  ['TV Cultura', ['tv cultura']],
+  ['TV Gazeta', ['tv gazeta']],
+  ['TV Brasil', ['tv brasil']],
+  ['CNT', ['rede cnt', 'cnt']],
+  ['Futura', ['canal futura', 'futura']],
+  ['Rede Vida', ['rede vida']],
+  ['TV Canção Nova', ['tv cancao nova', 'tv canção nova', 'cancao nova', 'canção nova']],
+  ['Rede Gospel', ['rede gospel']],
+  ['Rede Minas', ['rede minas']],
+  ['TV Aparecida', ['tv aparecida']],
+  ['Novo Tempo', ['novo tempo']],
+];
+
+const ESTADOS = {
+  ac: 'Acre', al: 'Alagoas', ap: 'Amapá', am: 'Amazonas', ba: 'Bahia', ce: 'Ceará', df: 'Distrito Federal',
+  es: 'Espírito Santo', go: 'Goiás', ma: 'Maranhão', mt: 'Mato Grosso', ms: 'Mato Grosso do Sul', mg: 'Minas Gerais',
+  pa: 'Pará', pb: 'Paraíba', pr: 'Paraná', pe: 'Pernambuco', pi: 'Piauí', rj: 'Rio de Janeiro',
+  rn: 'Rio Grande do Norte', rs: 'Rio Grande do Sul', ro: 'Rondônia', rr: 'Roraima', sc: 'Santa Catarina',
+  sp: 'São Paulo', se: 'Sergipe', to: 'Tocantins',
+};
+const NOMES_ESTADOS = Object.fromEntries(Object.values(ESTADOS).map((n) => [norm(n), n]));
+
+function norm(s) {
+  return (s || '').normalize('NFD').replace(/\p{Mn}+/gu, '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+/** "SBT Nacional, SBT Nacional (1080p) [Not 24/7]" -> { nome: "SBT Nacional", qualidade: "1080p", parcial } */
+function limparNome(raw) {
+  const parcial = /not 24\/7/i.test(raw);
+  const qualidade = (raw.match(/\((\d{3,4}[pi])\)/i) || [])[1] || '';
+  let nome = raw.split(',').map((s) => s.trim()).filter(Boolean).pop() || raw;
+  nome = nome.replace(/\[[^\]]*\]/g, '').replace(/\(\d{3,4}[pi]\)/gi, '').replace(/️/g, '')
+    .replace(/[ⓎⒼ]/g, '').replace(/\s+HD$/i, '').replace(/\s+/g, ' ').trim();
+  return { nome, qualidade, parcial };
+}
+
+function pago(nome) {
+  const n = ` ${norm(nome)} `;
+  return PAGOS.some((p) => n.includes(` ${p}`) || n.startsWith(` ${p}`));
+}
+
+/** Região escrita por extenso: "Interior SP" -> "Interior de São Paulo", "Parana" -> "Paraná". */
+function regiao(resto) {
+  const r = resto.replace(/^[-–:|]\s*/, '').trim();
+  if (!r) return '';
+  const n = norm(r);
+  if (NOMES_ESTADOS[n]) return NOMES_ESTADOS[n];
+  const m = n.match(/^interior (?:de |do )?(\w\w)$/);
+  if (m && ESTADOS[m[1]]) return `Interior de ${ESTADOS[m[1]]}`;
+  if (ESTADOS[n]) return ESTADOS[n];
+  return r.split(' ').map((w) => (ESTADOS[norm(w)] && w.length === 2 ? ESTADOS[norm(w)] : w)).join(' ');
+}
+
+/** Nome do grupo + região. */
+function agrupar(nome) {
+  const n = norm(nome);
+  for (const [rede, prefixos] of REDES) {
+    for (const p of prefixos) {
+      if (n === p || n.startsWith(`${p} `) || (p.endsWith('!') && n.startsWith(p))) {
+        const resto = nome.slice(p.length).trim();
+        return { grupo: rede, regiao: regiao(resto) };
+      }
+    }
+  }
+  return { grupo: nome, regiao: '' };
+}
+
+async function get(url, ms = 20000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, { headers: { 'user-agent': UA }, signal: ctrl.signal, redirect: 'follow' });
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${url}`);
+    return await r.text();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function decode(s) {
+  return s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}
+
+async function iptvcat() {
+  const rows = [];
+  for (let page = 1; page <= 15; page++) {
+    const url = page === 1 ? IPTVCAT : `${IPTVCAT}/${page}`;
+    let html;
+    try {
+      html = await get(url);
+    } catch (e) {
+      console.warn('iptvcat:', e.message);
+      break;
+    }
+    const re = /<tr class="border-solid belongs_to_(\d+)">([\s\S]*?)<\/tr>\s*<tr class="belongs_to_\1">([\s\S]*?)<\/table>/g;
+    let m;
+    let found = 0;
+    while ((m = re.exec(html))) {
+      found++;
+      const nome = (m[2].match(/class="channel_name"[\s\S]*?title="([^"]*)">/) || [])[1];
+      const estado = (m[2].match(/<div class="state (\w+)"/) || [])[1];
+      const link = (m[3].match(/data-clipboard-text="([^"]+)"/) || [])[1];
+      if (nome && link) rows.push({ raw: decode(nome), estado, link });
+    }
+    if (!found || !/rel="next"/.test(html)) break;
+  }
+  const online = rows.filter((r) => r.estado === 'online');
+  console.log(`iptvcat: ${rows.length} canais, ${online.length} no ar`);
+  return online;
+}
+
+/**
+ * Logos pela base pública do iptv-org (canais do Brasil). O iptvcat bloqueia o IP depois de ~30 pedidos seguidos,
+ * então os links dele (mini-listas .m3u8) não são abertos aqui: o app abre só o do canal escolhido.
+ */
+async function logosIptvOrg() {
+  try {
+    const [channels, logos] = await Promise.all([
+      get('https://iptv-org.github.io/api/channels.json', 60000).then(JSON.parse),
+      get('https://iptv-org.github.io/api/logos.json', 60000).then(JSON.parse),
+    ]);
+    const logoById = new Map();
+    for (const l of logos) if (l.in_use !== false && !l.feed && !logoById.has(l.channel)) logoById.set(l.channel, l.url);
+    const byName = new Map();
+    for (const c of channels) {
+      if (c.country !== 'BR' || !logoById.has(c.id)) continue;
+      for (const n of [c.name, ...(c.alt_names || [])]) {
+        const k = norm(n).replace(/[^a-z0-9]+/g, '');
+        if (k && !byName.has(k)) byName.set(k, logoById.get(c.id));
+      }
+    }
+    console.log(`iptv-org: ${byName.size} nomes com logo`);
+    return byName;
+  } catch (e) {
+    console.warn('iptv-org:', e.message);
+    return new Map();
+  }
+}
+
+async function freeTv() {
+  try {
+    const txt = await get(FREE_TV);
+    const out = [];
+    const lines = txt.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].startsWith('#EXTINF')) continue;
+      const url = (lines[i + 1] || '').trim();
+      if (!/^https?:/.test(url) || /youtube\.com|youtu\.be/.test(url)) continue; // YouTube não toca no player
+      const raw = lines[i].slice(lines[i].lastIndexOf(',') + 1).trim();
+      const logo = (lines[i].match(/tvg-logo="([^"]*)"/) || [])[1] || '';
+      out.push({ raw, url, logo, fonte: 'Free-TV' });
+    }
+    console.log(`Free-TV: ${out.length} canais`);
+    return out;
+  } catch (e) {
+    console.warn('Free-TV:', e.message);
+    return [];
+  }
+}
+
+const free = await freeTv();
+const cat = (await iptvcat()).map((r) => ({ ...r, url: r.link, logo: '', fonte: 'iptvcat' }));
+const logos = await logosIptvOrg();
+const logoDe = (nome) => logos.get(norm(nome).replace(/[^a-z0-9]+/g, '')) || '';
+
+const grupos = new Map();
+for (const c of [...free, ...cat]) {
+  const { nome, qualidade, parcial } = limparNome(c.raw);
+  if (!nome || pago(nome)) continue;
+  const { grupo, regiao: reg } = agrupar(nome);
+  const key = norm(grupo);
+  if (!grupos.has(key)) grupos.set(key, { nome: grupo, logo: '', variantes: [] });
+  const g = grupos.get(key);
+  const logo = c.logo || logoDe(nome) || logoDe(grupo);
+  if (!g.logo && logo) g.logo = logo;
+  if (g.variantes.some((v) => v.url === c.url)) continue;
+  // lista: true = o endereço é uma mini-lista do iptvcat; o app abre e toca o link que estiver dentro.
+  g.variantes.push({ regiao: reg, url: c.url, qualidade, parcial, fonte: c.fonte, lista: c.fonte === 'iptvcat' });
+}
+
+// Mesma região repetida = "Opção 2", "Opção 3"; sem região = "Nacional" (quando há outras regiões) ou vazio.
+const qNum = (q) => parseInt(q, 10) || 0;
+for (const g of grupos.values()) {
+  g.variantes.sort((a, b) => (a.regiao ? 1 : 0) - (b.regiao ? 1 : 0) || a.regiao.localeCompare(b.regiao, 'pt') ||
+    (a.fonte === 'Free-TV' ? -1 : 0) - (b.fonte === 'Free-TV' ? -1 : 0) || qNum(b.qualidade) - qNum(a.qualidade));
+  const temRegioes = g.variantes.some((v) => v.regiao);
+  const vistos = {};
+  for (const v of g.variantes) {
+    const base = v.regiao || (temRegioes ? 'Nacional' : 'Sinal principal');
+    vistos[base] = (vistos[base] || 0) + 1;
+    v.nome = vistos[base] > 1 ? `${base} · opção ${vistos[base]}` : base;
+  }
+}
+
+const ordemRedes = REDES.map(([n]) => norm(n));
+const canais = [...grupos.values()].sort((a, b) => {
+  const ia = ordemRedes.indexOf(norm(a.nome));
+  const ib = ordemRedes.indexOf(norm(b.nome));
+  if (ia !== ib) return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+  return a.nome.localeCompare(b.nome, 'pt');
+});
+
+await mkdir(path.join(OUT, 'canais'), { recursive: true });
+await writeFile(path.join(OUT, 'canais', 'brasil.json'), JSON.stringify({ atualizado: new Date().toISOString(), canais }));
+console.log(`canais/brasil.json: ${canais.length} canais, ${canais.reduce((s, c) => s + c.variantes.length, 0)} sinais`);
