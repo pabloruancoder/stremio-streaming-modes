@@ -4,7 +4,7 @@
 // Saída: <dist>/canais/brasil.json
 //
 // Canais pagos (Telecine, ESPN, HBO...) ficam de fora: nas listas públicas eles são retransmissões sem licença.
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const OUT = process.argv[2] || '../dist';
@@ -191,9 +191,46 @@ async function freeTv() {
 }
 
 const free = await freeTv();
-const cat = (await iptvcat()).map((r) => ({ ...r, url: r.link, logo: '', fonte: 'iptvcat' }));
+// Links do iptvcat (mini-listas) abertos devagar, com memória entre execuções (addon/data fica no cache do Actions).
+// O iptvcat bloqueia o IP com muitos pedidos seguidos: 1 pedido a cada 2,5 s, no máximo 70 por execução, e para ao
+// primeiro sinal de bloqueio (3 falhas seguidas). O que não deu para abrir vai como mini-lista e o app abre na hora.
+const CACHE = 'data/canais-iptvcat.json';
+const memoria = JSON.parse(await readFile(CACHE, 'utf8').catch(() => '{}'));
+const listaCat = await iptvcat();
+const DIA = 24 * 3600 * 1000;
+const fila = listaCat.filter((r) => !memoria[r.link] || Date.now() - memoria[r.link].em > DIA)
+  .sort((a, b) => (memoria[a.link]?.em || 0) - (memoria[b.link]?.em || 0)).slice(0, 70);
+let falhas = 0;
+let abertos = 0;
+for (const r of fila) {
+  if (falhas >= 3) { console.warn('iptvcat: parece bloqueado, para por aqui'); break; }
+  try {
+    const txt = await get(r.link, 12000);
+    const url = txt.split(/\r?\n/).map((l) => l.trim()).find((l) => /^https?:/.test(l));
+    if (url) {
+      memoria[r.link] = { url: url.replace(/[?&]checkedby:iptvcat\.net$/, ''), logo: (txt.match(/tvg-logo="([^"]*)"/) || [])[1] || '', em: Date.now() };
+      abertos++;
+    }
+    falhas = 0;
+  } catch {
+    falhas++;
+  }
+  await new Promise((ok) => setTimeout(ok, 2500));
+}
+console.log(`iptvcat: ${abertos} links abertos agora, ${listaCat.filter((r) => memoria[r.link]).length}/${listaCat.length} com endereço direto`);
+await mkdir('data', { recursive: true });
+await writeFile(CACHE, JSON.stringify(memoria));
+const cat = listaCat.map((r) => memoria[r.link]
+  ? { ...r, url: memoria[r.link].url, logo: memoria[r.link].logo, fonte: 'iptvcat', lista: false }
+  : { ...r, url: r.link, logo: '', fonte: 'iptvcat', lista: true });
 const logos = await logosIptvOrg();
 const logoDe = (nome) => logos.get(norm(nome).replace(/[^a-z0-9]+/g, '')) || '';
+
+/** SVG do Wikimedia não abre na TV: usa a miniatura PNG que o próprio Wikimedia gera. */
+function pngWiki(u) {
+  const m = (u || '').match(/^https:\/\/upload\.wikimedia\.org\/wikipedia\/([^/]+)\/(\w)\/(\w\w)\/([^/]+\.svg)$/i);
+  return m ? `https://upload.wikimedia.org/wikipedia/${m[1]}/thumb/${m[2]}/${m[3]}/${m[4]}/330px-${m[4]}.png` : (u || '');
+}
 
 const grupos = new Map();
 for (const c of [...free, ...cat]) {
@@ -203,11 +240,11 @@ for (const c of [...free, ...cat]) {
   const key = norm(grupo);
   if (!grupos.has(key)) grupos.set(key, { nome: grupo, logo: '', variantes: [] });
   const g = grupos.get(key);
-  const logo = c.logo || logoDe(nome) || logoDe(grupo);
+  const logo = pngWiki(c.logo || logoDe(nome) || logoDe(grupo));
   if (!g.logo && logo) g.logo = logo;
   if (g.variantes.some((v) => v.url === c.url)) continue;
   // lista: true = o endereço é uma mini-lista do iptvcat; o app abre e toca o link que estiver dentro.
-  g.variantes.push({ regiao: reg, url: c.url, qualidade, parcial, fonte: c.fonte, lista: c.fonte === 'iptvcat' });
+  g.variantes.push({ regiao: reg, url: c.url, qualidade, parcial, fonte: c.fonte, lista: !!c.lista });
 }
 
 // Mesma região repetida = "Opção 2", "Opção 3"; sem região = "Nacional" (quando há outras regiões) ou vazio.
