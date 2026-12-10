@@ -51,6 +51,14 @@ const ESTADOS = {
   sp: 'São Paulo', se: 'Sergipe', to: 'Tocantins',
 };
 const NOMES_ESTADOS = Object.fromEntries(Object.values(ESTADOS).map((n) => [norm(n), n]));
+// Cidades e apelidos que aparecem nos nomes (ex.: "Record TV Belem", "Record TV Itapoan").
+const APELIDOS = {
+  belem: 'Pará (Belém)', brasilia: 'Distrito Federal (Brasília)', goias: 'Goiás', goiania: 'Goiás (Goiânia)',
+  itapoan: 'Bahia (Itapoan)', salvador: 'Bahia (Salvador)', minas: 'Minas Gerais', bh: 'Minas Gerais (BH)',
+  'belo horizonte': 'Minas Gerais (BH)', rio: 'Rio de Janeiro', recife: 'Pernambuco (Recife)', manaus: 'Amazonas (Manaus)',
+  'porto alegre': 'Rio Grande do Sul (Porto Alegre)', curitiba: 'Paraná (Curitiba)', fortaleza: 'Ceará (Fortaleza)',
+  parana: 'Paraná', cuiaba: 'Mato Grosso (Cuiabá)', maceio: 'Alagoas (Maceió)', natal: 'Rio Grande do Norte (Natal)',
+};
 
 function norm(s) {
   return (s || '').normalize('NFD').replace(/\p{Mn}+/gu, '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -77,6 +85,7 @@ function regiao(resto) {
   if (!r) return '';
   const n = norm(r);
   if (NOMES_ESTADOS[n]) return NOMES_ESTADOS[n];
+  if (APELIDOS[n]) return APELIDOS[n];
   const m = n.match(/^interior (?:de |do )?(\w\w)$/);
   if (m && ESTADOS[m[1]]) return `Interior de ${ESTADOS[m[1]]}`;
   if (ESTADOS[n]) return ESTADOS[n];
@@ -136,7 +145,9 @@ async function iptvcat() {
     }
     if (!found || !/rel="next"/.test(html)) break;
   }
-  const online = rows.filter((r) => r.estado === 'online');
+  // "geo" = Geo-blocked: bloqueado FORA do Brasil (o checador do iptvcat não é daqui). Para quem está no Brasil
+  // funciona — é onde estão as Records regionais e a Band. Só "offline" fica de fora.
+  const online = rows.filter((r) => r.estado === 'online' || r.estado === 'geo');
   console.log(`iptvcat: ${rows.length} canais, ${online.length} no ar`);
   return online;
 }
@@ -199,7 +210,7 @@ const memoria = JSON.parse(await readFile(CACHE, 'utf8').catch(() => '{}'));
 const listaCat = await iptvcat();
 const DIA = 24 * 3600 * 1000;
 const fila = listaCat.filter((r) => !memoria[r.link] || Date.now() - memoria[r.link].em > DIA)
-  .sort((a, b) => (memoria[a.link]?.em || 0) - (memoria[b.link]?.em || 0)).slice(0, 70);
+  .sort((a, b) => (memoria[a.link]?.em || 0) - (memoria[b.link]?.em || 0)).slice(0, process.env.IPTVCAT_SEM_ABRIR ? 0 : 70);
 let falhas = 0;
 let abertos = 0;
 for (const r of fila) {
