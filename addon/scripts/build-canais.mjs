@@ -1,5 +1,6 @@
 // Canais de TV ao vivo do Brasil para a aba "TV" do app da Fire TV (Streaming Modes TV).
-// Fontes: Free-TV (github.com/Free-TV/IPTV, só canais abertos) + iptvcat.net/brazil (só os que estão no ar).
+// Fontes: Free-TV (github.com/Free-TV/IPTV, só canais abertos) + iptvcat.net/brazil (só os que estão no ar) +
+// iptv-org (lista do Brasil, com categorias e afiliadas regionais).
 // Junta o mesmo canal de regiões diferentes (ex.: RecordTV + RecordTV Interior SP) em um item com várias regiões.
 // Saída: <dist>/canais/brasil.json
 //
@@ -10,6 +11,7 @@ import path from 'node:path';
 const OUT = process.argv[2] || '../dist';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36';
 const FREE_TV = 'https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_brazil.m3u8';
+const IPTV_ORG = 'https://iptv-org.github.io/iptv/countries/br.m3u';
 const IPTVCAT = process.env.IPTVCAT_URL || 'https://iptvcat.net/brazil__1'; // IPTVCAT_URL: só para testar com páginas salvas
 
 // Marcas de TV paga: ficam de fora.
@@ -42,6 +44,36 @@ const REDES = [
   ['TV Aparecida', ['tv aparecida']],
   ['Novo Tempo', ['novo tempo']],
 ];
+
+// Rede (campo "network" do iptv-org) -> grupo. Afiliadas com outro nome (ex.: "TV Paraense") viram região da rede.
+const REDE_POR_NETWORK = {
+  'tv globo': 'TV Globo', globo: 'TV Globo', 'rede globo': 'TV Globo', sbt: 'SBT', 'canais sbt': 'SBT',
+  'sistema brasileiro de televisao': 'SBT', band: 'Band', 'redetv!': 'RedeTV!', 'rede cnt': 'CNT', 'rede futura': 'Futura',
+  record: 'Record TV', recordtv: 'Record TV', 'record tv': 'Record TV',
+};
+// Grandes redes de TV aberta: categoria "TV aberta".
+const TV_ABERTA = new Set(['TV Globo', 'Record TV', 'SBT', 'Band', 'RedeTV!', 'TV Cultura', 'TV Gazeta', 'TV Brasil', 'CNT',
+  'Rede Vida', 'TV Canção Nova', 'Rede Minas', 'TV Aparecida', 'Futura', 'Novo Tempo', 'Rede Gospel', 'Record News']);
+// Categoria do iptv-org (group-title / categories) -> nossa categoria. A primeira que bater vale.
+const CATEGORIAS = [
+  ['Infantil e desenhos', ['kids', 'animation', 'family']],
+  ['Notícias', ['news', 'business', 'weather']],
+  ['Esportes', ['sports', 'auto']],
+  ['Religiosos', ['religious']],
+  ['Música', ['music']],
+  ['Filmes e séries', ['movies', 'series', 'classic', 'comedy']],
+  ['Documentários e cultura', ['documentary', 'education', 'culture', 'science', 'travel', 'cooking', 'lifestyle']],
+  ['Governo e legislativo', ['legislative']],
+  ['Campo e agro', ['outdoor']],
+  ['Compras', ['shop']],
+];
+const ORDEM_CATEGORIAS = ['TV aberta', 'Notícias', 'Infantil e desenhos', 'Esportes', 'Filmes e séries', 'Variedades',
+  'Documentários e cultura', 'Religiosos', 'Música', 'Campo e agro', 'Governo e legislativo', 'Compras'];
+function categoria(cats) {
+  const cs = (cats || []).map((c) => norm(c));
+  for (const [nome, chaves] of CATEGORIAS) if (cs.some((c) => chaves.includes(c))) return nome;
+  return 'Variedades';
+}
 
 const ESTADOS = {
   ac: 'Acre', al: 'Alagoas', ap: 'Amapá', am: 'Amazonas', ba: 'Bahia', ce: 'Ceará', df: 'Distrito Federal',
@@ -92,8 +124,8 @@ function regiao(resto) {
   return r.split(' ').map((w) => (ESTADOS[norm(w)] && w.length === 2 ? ESTADOS[norm(w)] : w)).join(' ');
 }
 
-/** Nome do grupo + região. */
-function agrupar(nome) {
+/** Nome do grupo + região. [network] = rede do iptv-org (afiliada com outro nome vira região da rede). */
+function agrupar(nome, network) {
   const n = norm(nome);
   for (const [rede, prefixos] of REDES) {
     for (const p of prefixos) {
@@ -103,6 +135,8 @@ function agrupar(nome) {
       }
     }
   }
+  const rede = REDE_POR_NETWORK[norm(network)];
+  if (rede) return { grupo: rede, regiao: nome };
   return { grupo: nome, regiao: '' };
 }
 
@@ -165,18 +199,50 @@ async function logosIptvOrg() {
     const logoById = new Map();
     for (const l of logos) if (l.in_use !== false && !l.feed && !logoById.has(l.channel)) logoById.set(l.channel, l.url);
     const byName = new Map();
+    const infoPorNome = new Map();
+    const infoPorId = new Map();
     for (const c of channels) {
-      if (c.country !== 'BR' || !logoById.has(c.id)) continue;
+      infoPorId.set(c.id, { categorias: c.categories || [], network: c.network || '' });
+      if (c.country !== 'BR') continue;
       for (const n of [c.name, ...(c.alt_names || [])]) {
         const k = norm(n).replace(/[^a-z0-9]+/g, '');
-        if (k && !byName.has(k)) byName.set(k, logoById.get(c.id));
+        if (!k) continue;
+        if (logoById.has(c.id) && !byName.has(k)) byName.set(k, logoById.get(c.id));
+        if (!infoPorNome.has(k)) infoPorNome.set(k, infoPorId.get(c.id));
       }
     }
     console.log(`iptv-org: ${byName.size} nomes com logo`);
-    return byName;
+    return { byName, infoPorNome, infoPorId };
   } catch (e) {
     console.warn('iptv-org:', e.message);
-    return new Map();
+    return { byName: new Map(), infoPorNome: new Map(), infoPorId: new Map() };
+  }
+}
+
+/** Lista do Brasil do iptv-org. Sinais que exigem cabeçalhos (referer/user-agent) ficam de fora: o player não os manda. */
+async function iptvOrg() {
+  try {
+    const txt = await get(IPTV_ORG, 60000);
+    const out = [];
+    const lines = txt.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].startsWith('#EXTINF')) continue;
+      let j = i + 1;
+      let precisaCabecalho = false;
+      while (j < lines.length && lines[j].startsWith('#')) { if (/^#EXTVLCOPT|^#KODIPROP/.test(lines[j])) precisaCabecalho = true; j++; }
+      const url = (lines[j] || '').trim();
+      if (!/^https?:/.test(url) || precisaCabecalho || /youtube\.com|youtu\.be/.test(url)) continue;
+      const raw = lines[i].slice(lines[i].lastIndexOf(',') + 1).trim();
+      const logo = (lines[i].match(/tvg-logo="([^"]*)"/) || [])[1] || '';
+      const id = ((lines[i].match(/tvg-id="([^"]*)"/) || [])[1] || '').split('@')[0];
+      const grupos = ((lines[i].match(/group-title="([^"]*)"/) || [])[1] || '').split(';');
+      out.push({ raw, url, logo, id, categorias: grupos, fonte: 'iptv-org' });
+    }
+    console.log(`iptv-org: ${out.length} sinais`);
+    return out;
+  } catch (e) {
+    console.warn('iptv-org lista:', e.message);
+    return [];
   }
 }
 
@@ -234,8 +300,11 @@ await writeFile(CACHE, JSON.stringify(memoria));
 const cat = listaCat.map((r) => memoria[r.link]
   ? { ...r, url: memoria[r.link].url, logo: memoria[r.link].logo, fonte: 'iptvcat', lista: false }
   : { ...r, url: r.link, logo: '', fonte: 'iptvcat', lista: true });
-const logos = await logosIptvOrg();
-const logoDe = (nome) => logos.get(norm(nome).replace(/[^a-z0-9]+/g, '')) || '';
+const org = await iptvOrg();
+const base = await logosIptvOrg();
+const chave = (nome) => norm(nome).replace(/[^a-z0-9]+/g, '');
+const logoDe = (nome) => base.byName.get(chave(nome)) || '';
+const infoDe = (c, nome) => (c.id && base.infoPorId.get(c.id)) || base.infoPorNome.get(chave(nome)) || null;
 
 /** SVG do Wikimedia não abre na TV: usa a miniatura PNG que o próprio Wikimedia gera. */
 function pngWiki(u) {
@@ -244,16 +313,20 @@ function pngWiki(u) {
 }
 
 const grupos = new Map();
-for (const c of [...free, ...cat]) {
+for (const c of [...free, ...cat, ...org]) {
   const { nome, qualidade, parcial } = limparNome(c.raw);
   if (!nome || pago(nome)) continue;
-  const { grupo, regiao: reg } = agrupar(nome);
+  const info = infoDe(c, nome);
+  const { grupo, regiao: reg } = agrupar(nome, info?.network);
   const key = norm(grupo);
-  if (!grupos.has(key)) grupos.set(key, { nome: grupo, logo: '', variantes: [] });
+  if (!grupos.has(key)) grupos.set(key, { nome: grupo, logo: '', categoria: '', variantes: [] });
   const g = grupos.get(key);
+  if (!g.categoria || g.categoria === 'Variedades') {
+    g.categoria = TV_ABERTA.has(grupo) ? 'TV aberta' : categoria(c.categorias?.length ? c.categorias : info?.categorias);
+  }
   const logo = pngWiki(c.logo || logoDe(nome) || logoDe(grupo));
   if (!g.logo && logo) g.logo = logo;
-  if (g.variantes.some((v) => v.url === c.url)) continue;
+  if (g.variantes.some((v) => v.url === c.url || v.url.split('?')[0] === c.url.split('?')[0])) continue;
   // lista: true = o endereço é uma mini-lista do iptvcat; o app abre e toca o link que estiver dentro.
   g.variantes.push({ regiao: reg, url: c.url, qualidade, parcial, fonte: c.fonte, lista: !!c.lista });
 }
@@ -272,6 +345,8 @@ for (const g of grupos.values()) {
   }
 }
 
+// Canal fora de uma rede conhecida e sem categoria do iptv-org também cai em "Variedades".
+for (const g of grupos.values()) if (!g.categoria) g.categoria = 'Variedades';
 const ordemRedes = REDES.map(([n]) => norm(n));
 const canais = [...grupos.values()].sort((a, b) => {
   const ia = ordemRedes.indexOf(norm(a.nome));
@@ -281,5 +356,6 @@ const canais = [...grupos.values()].sort((a, b) => {
 });
 
 await mkdir(path.join(OUT, 'canais'), { recursive: true });
-await writeFile(path.join(OUT, 'canais', 'brasil.json'), JSON.stringify({ atualizado: new Date().toISOString(), canais }));
+await writeFile(path.join(OUT, 'canais', 'brasil.json'), JSON.stringify({ atualizado: new Date().toISOString(),
+  categorias: ORDEM_CATEGORIAS.filter((c) => canais.some((g) => g.categoria === c)), canais }));
 console.log(`canais/brasil.json: ${canais.length} canais, ${canais.reduce((s, c) => s + c.variantes.length, 0)} sinais`);
