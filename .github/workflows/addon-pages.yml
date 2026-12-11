@@ -49,6 +49,11 @@ jobs:
         working-directory: addon
         continue-on-error: true
         run: node scripts/build-canais.mjs ../dist
+      # Programação dos canais ("Agora: ... · A seguir: ...") -> /canais/epg.json. Só a grade, nenhum link de vídeo.
+      - name: Gerar programação dos canais
+        working-directory: addon
+        continue-on-error: true
+        run: node scripts/build-epg.mjs ../dist
       # Intros próprias (addon/intro-publica/<modo>.mp4) ficam em /intro/<modo>.mp4 no Pages.
       - name: Copiar intros públicas
         run: |
